@@ -1,106 +1,463 @@
+"""
+Plot signal selection efficiencies for X->YH->6b mass points.
+
+Modelled on HHH_2DAlphabet/tools/plotLimits.py, but for selection efficiencies
+read from cut-flow histograms instead of limits. Every input file is opened only
+once and the efficiencies for all requested selections (boosted, semiboosted)
+and categories (Pass, Fail) are extracted in that single pass. One plot is then
+produced per (selection, category) combination.
+
+Modes:
+  * 2D efficiency map vs (mX, mY)           : one input folder
+  * 2D ratio map (input2 / input1)          : two input folders
+  * 1D efficiency vs mY (fixed mX) or vs mX
+    (fixed mY), one curve per input folder  : --mX or --mY
+  * 1D ratios to the first input            : --mX/--mY together with --ratio
+
+Examples:
+  python plotEfficiency.py -i /STORE/HHH/Histograms/Run2/latest
+  python plotEfficiency.py -i old/ new/ -l Old New
+  python plotEfficiency.py -i old/ new/ -l Old New --mX 2000 --ratio
+
+
+Credits: Claude AI
+"""
+
+import argparse
+import glob
+import os
+import re
+import sys
+from pathlib import Path
+
 import ROOT
-import copy
+
+try:
+    from TwoDAlphabet.ext import CMS_lumi
+except ImportError:
+    CMS_lumi = None
 
 
-mass_points = [
-  (1000, 300), (1000, 600), (1000, 800),
-  (1200, 300), (1200, 600), (1200, 800), (1200, 1000),
-  (1600, 300), (1600, 600), (1600, 800), (1600, 1000), (1600, 1200), (1600, 1400),
-  (2000, 300), (2000, 600), (2000, 800), (2000, 1000), (2000, 1200), (2000, 1600), (2000, 1800),
-  (2500, 300), (2500, 600), (2500, 800), (2500, 1000), (2500, 1200), (2500, 1600), (2500, 2000), (2500, 2200), (2500, 2300),
-  (3000, 300), (3000, 600), (3000, 800), (3000, 1000), (3000, 1200), (3000, 1600), (3000, 2000), (3000, 2500), (3000, 2800),
-  (3500, 300), (3500, 600), (3500, 800), (3500, 1000), (3500, 1200), (3500, 1600), (3500, 2000), (3500, 2500), (3500, 2800), (3500, 3000), (3500, 3300),
-  (4000, 300), (4000, 600), (4000, 800), (4000, 1000), (4000, 1200), (4000, 1600), (4000, 2000), (4000, 2500), (4000, 2800), (4000, 3000), (4000, 3500), (4000, 3800)
-]
+SAMPLE_PREFIX = 'XToYHTo6B'
+FILE_PATTERN = re.compile(SAMPLE_PREFIX + r'_MX-(\d+)_MY-(\d+)_Histograms\.root$')
+
+# Default z-axis maximum per category for 2D efficiency maps (as in the original script)
+DEFAULT_MAX_Z = {'Pass': 0.30, 'Fail': 0.005}
+DEFAULT_RATIO_RANGE = (0.85, 1.15)
 
 
-def makePlot(path, cut_flow, step, hmax):
+# ---------------------------------------------------------------------------
+# Data collection
+# ---------------------------------------------------------------------------
 
-    selection = 'boosted'
-    if 'semiboosted' in cut_flow:
-        selection = 'semiboosted'
+def findSamples(inputDir):
+    """Return a sorted list of (mX, mY, file_path) found in inputDir."""
+    samples = []
+    for file_path in glob.glob(os.path.join(inputDir, SAMPLE_PREFIX + '_MX-*_MY-*_Histograms.root')):
+        m = FILE_PATTERN.search(os.path.basename(file_path))
+        if m:
+            samples.append((int(m.group(1)), int(m.group(2)), file_path))
+    return sorted(samples)
 
-    gr_limit = copy.deepcopy(ROOT.TGraph2D())
-    gr_limit.SetTitle(";m_{X} [GeV];m_{Y} [GeV];Selection efficiency (" + selection + ", " + step + ")")
 
-    max_eff = 0.
-    bin_total = 1
-    bin_step = -1
-    n = 0
-    for (mX, mY) in mass_points:
-        sample = 'XToYHTo6B_MX-{0}_MY-{1}'.format(mX, mY)
+def getBinByLabel(hist, label):
+    axis = hist.GetXaxis()
+    for b in range(1, axis.GetNbins() + 1):
+        if axis.GetBinLabel(b) == label:
+            return b
+    return -1
 
-        print("\nProcessing {0}...".format(sample))
-        
-        file_path = '{0}/{1}_Histograms.root'.format(path, sample)
+
+def getEfficiencies(inputDir, categories, region, syst, m_X=None, m_Y=None):
+    """
+    Open each signal file in inputDir once and extract the efficiency for every
+    (selection, step) in categories.
+
+    Returns {(selection, step): {(mX, mY): efficiency}}.
+    """
+    effs = {cat: {} for cat in categories}
+    selections = sorted(set(sel for sel, _ in categories))
+
+    samples = findSamples(inputDir)
+    if not samples:
+        print("WARNING: No signal files found in {0}".format(inputDir))
+
+    for (mX, mY, file_path) in samples:
+        if m_X is not None and mX != m_X:
+            continue
+        if m_Y is not None and mY != m_Y:
+            continue
 
         f = ROOT.TFile.Open(file_path)
+        if not f or f.IsZombie():
+            print("WARNING: Could not open {0}, skipping".format(file_path))
+            continue
 
-        cf = f.Get(cut_flow)
-        if (bin_step==-1):
-            axis = cf.GetXaxis()
-            for b in range(1, axis.GetNbins() + 1):
-                if axis.GetBinLabel(b) == step:
-                    bin_step = b
-                    break
+        for sel in selections:
+            hname = 'cutFlowHisto_{0}_{1}_{2}'.format(region, sel, syst)
+            cf = f.Get(hname)
+            if not cf:
+                print("WARNING: {0} not found in {1}, skipping".format(hname, file_path))
+                continue
 
-        totalCount = cf.GetBinContent(bin_total)
-        passCount = cf.GetBinContent(bin_step)
-        eff = passCount/totalCount
-        if eff > max_eff:
-            max_eff = eff
+            totalCount = cf.GetBinContent(1)
+            if totalCount <= 0.:
+                print("WARNING: Zero total count in {0} for (mX, mY) = ({1}, {2}), skipping".format(hname, mX, mY))
+                continue
 
-        print("eff = {0}".format(eff))
-        
-        gr_limit.SetPoint(n,mX,mY,eff)
-        
-        n += 1
+            for (s, step) in categories:
+                if s != sel:
+                    continue
+                bin_step = getBinByLabel(cf, step)
+                if bin_step < 0:
+                    print("WARNING: Bin '{0}' not found in {1} in {2}, skipping".format(step, hname, file_path))
+                    continue
+                effs[(sel, step)][(mX, mY)] = cf.GetBinContent(bin_step) / totalCount
 
-    print("\nMaximum efficiency: {0}\n".format(max_eff))
+        f.Close()
 
-    c = ROOT.TCanvas("c", "",1000,900)
+    return effs
+
+
+def getRatios(num, den):
+    ratios = {}
+    for key in num:
+        if key not in den:
+            print("WARNING: Mass point {0} missing from the denominator input, skipping".format(key))
+            continue
+        if den[key] == 0.:
+            print("WARNING: Zero denominator efficiency for mass point {0}, skipping".format(key))
+            continue
+        ratios[key] = num[key] / den[key]
+    return ratios
+
+
+# ---------------------------------------------------------------------------
+# Graph helpers
+# ---------------------------------------------------------------------------
+
+def make1DGraph(values, m_X):
+    # if mX is fixed, plot vs mY; otherwise vs mX
+    idx = 1 if m_X is not None else 0
+    points = sorted((key[idx], val) for key, val in values.items())
+    graph = ROOT.TGraph()
+    for n, (x, y) in enumerate(points):
+        graph.SetPoint(n, x, y)
+    return graph
+
+
+def make2DGraph(values):
+    graph = ROOT.TGraph2D()
+    for n, ((mX, mY), val) in enumerate(sorted(values.items())):
+        graph.SetPoint(n, mX, mY, val)
+    return graph
+
+
+def getLegendLabels(legends, inputs, ratio):
+    defaults = [os.path.basename(os.path.normpath(i)) for i in inputs]
+    labels = legends if (legends and len(legends) == len(inputs)) else None
+
+    if ratio:
+        if legends and len(legends) == len(inputs) - 1:
+            return legends
+        base = labels if labels else defaults
+        return ["{0} / {1}".format(base[i], base[0]) for i in range(1, len(inputs))]
+
+    return labels if labels else defaults
+
+
+def drawCMSLabel(c, extraText):
+    if CMS_lumi is not None:
+        CMS_lumi.extraText = extraText
+        CMS_lumi.writeExtraText = bool(extraText)
+        CMS_lumi.lumi_sqrtS = "13 TeV"
+        CMS_lumi.cmsTextSize = 0.4
+        CMS_lumi.lumiTextSize = 0.4
+        CMS_lumi.cmsTextOffset = 0.2
+        CMS_lumi.CMS_lumi(c, 0, 11)
+    else:
+        # simple fallback when TwoDAlphabet is not available
+        latex = ROOT.TLatex()
+        latex.SetNDC()
+        latex.SetTextAlign(11)
+        latex.SetTextFont(61)
+        latex.SetTextSize(0.045)
+        x = c.GetLeftMargin()
+        y = 1. - c.GetTopMargin() + 0.01
+        latex.DrawLatex(x, y, "CMS")
+        if extraText:
+            latex.SetTextFont(52)
+            latex.SetTextSize(0.035)
+            latex.DrawLatex(x + 0.09, y, extraText)
+        latex.SetTextFont(42)
+        latex.SetTextAlign(31)
+        latex.SetTextSize(0.035)
+        latex.DrawLatex(1. - c.GetRightMargin(), y, "13 TeV")
+
+
+def saveCanvas(c, output, tag, extensions):
+    stem = Path(output)
+    stem = stem.with_name(stem.name[:-len(stem.suffix)] if stem.suffix else stem.name)
+    for ext in extensions:
+        if not ext.startswith('.'):
+            ext = '.' + ext
+        c.SaveAs('{0}_{1}{2}'.format(stem, tag, ext))
+
+
+# ---------------------------------------------------------------------------
+# Plotting
+# ---------------------------------------------------------------------------
+
+def make2DPlot(effs, selection, step, labels, logZ, minZ, maxZ, extraText, output, extensions):
+    effLabel = "Selection efficiency ({0}, {1})".format(selection, step)
+    tag = '{0}_{1}'.format(selection, step)
+
+    if len(effs) == 1:
+        values = effs[0]
+        if not values:
+            print("WARNING: No points for {0}, {1}; skipping plot".format(selection, step))
+            return
+        zTitle = effLabel
+        zmin = 0. if minZ is None else minZ
+        zmax = DEFAULT_MAX_Z.get(step) if maxZ is None else maxZ
+        if logZ and zmin <= 0.:
+            zmin = 0.1 * min(v for v in values.values() if v > 0.) if any(v > 0. for v in values.values()) else 1e-6
+    else:
+        values = getRatios(effs[1], effs[0])
+        if not values:
+            print("WARNING: No common points for {0}, {1}; skipping ratio plot".format(selection, step))
+            return
+        zTitle = "Ratio of selection efficiencies ({0}, {1})".format(selection, step)
+        if labels and len(labels) == 2:
+            zTitle += " ({1} / {0})".format(*labels)
+        zmin = DEFAULT_RATIO_RANGE[0] if minZ is None else minZ
+        zmax = DEFAULT_RATIO_RANGE[1] if maxZ is None else maxZ
+        tag += '_ratio'
+
+    maxVal = max(values.values())
+    maxKey = max(values, key=values.get)
+    print("{0}, {1}: maximum {2} = {3:.5g} at (mX, mY) = {4}".format(
+        selection, step, 'ratio' if len(effs) > 1 else 'efficiency', maxVal, maxKey))
+
+    minVal = min(values.values())
+    minKey = min(values, key=values.get)
+    print("{0}, {1}: minimum {2} = {3:.5g} at (mX, mY) = {4}".format(
+        selection, step, 'ratio' if len(effs) > 1 else 'efficiency', minVal, minKey))
+
+    graph = make2DGraph(values)
+    graph.SetTitle(";m_{X} [GeV];m_{Y} [GeV];" + zTitle)
+
+    c = ROOT.TCanvas("c_{0}".format(tag), "", 1000, 900)
     c.cd()
 
-    gr_limit.SetMinimum(0.)
-    gr_limit.SetMaximum(hmax)
+    if zmin is not None:
+        graph.SetMinimum(zmin)
+    if zmax is not None:
+        graph.SetMaximum(zmax)
 
-    gr_limit.Draw("cont4z")
+    graph.Draw("cont4z")
+    c.SetLogz(logZ)
 
-    #c.SetLogz()
+    drawCMSLabel(c, extraText)
+    c.Update()
+    saveCanvas(c, output, tag, extensions)
+    c.Close()
 
-    c.SaveAs('Signal_efficiency_map_{0}_{1}.png'.format(selection, step))
+
+def make1DPlot(effs, selection, step, labels, m_X, m_Y, ratio, logY, minY, maxY, extraText, output, extensions):
+    effLabel = "Selection efficiency ({0}, {1})".format(selection, step)
+    tag = '{0}_{1}'.format(selection, step)
+    tag += '_mX-{0}'.format(m_X) if m_X is not None else '_mY-{0}'.format(m_Y)
+
+    if ratio:
+        curves = [getRatios(e, effs[0]) for e in effs[1:]]
+        yTitle = "Ratio of selection efficiencies ({0}, {1})".format(selection, step)
+        tag += '_ratio'
+    else:
+        curves = effs
+        yTitle = effLabel
+
+    xTitle = "m_{Y} [GeV]" if m_X is not None else "m_{X} [GeV]"
+    fixed = "m_{{X}} = {0} GeV".format(m_X) if m_X is not None else "m_{{Y}} = {0} GeV".format(m_Y)
+
+    c = ROOT.TCanvas("c_{0}".format(tag), "", 1000, 900)
+    c.cd()
+    c.SetGrid()
+
+    mg = ROOT.TMultiGraph()
+    mg.SetTitle(";{0};{1}".format(xTitle, yTitle))
+    legend = ROOT.TLegend(0.50, 0.88 - 0.05 * (len(curves) + 1), 0.83, 0.88)
+    legend.SetBorderSize(0)
+    legend.SetFillStyle(0)
+    legend.SetHeader(fixed)
+
+    colors = [ROOT.kBlack, ROOT.kRed + 1, ROOT.kBlue + 1, ROOT.kGreen + 2,
+              ROOT.kMagenta + 1, ROOT.kOrange + 7, ROOT.kCyan + 2, ROOT.kViolet - 3]
+    graphs = []
+    for i, values in enumerate(curves):
+        if not values:
+            print("WARNING: No points for curve '{0}' ({1}, {2}); skipping curve".format(labels[i], selection, step))
+            continue
+        g = make1DGraph(values, m_X)
+        g.SetLineStyle(i % 10 + 1)
+        g.SetLineWidth(2)
+        g.SetLineColor(colors[i % len(colors)])
+        g.SetMarkerColor(colors[i % len(colors)])
+        g.SetMarkerStyle(20 + i % 14)
+        mg.Add(g)
+        legend.AddEntry(g, labels[i], "lp")
+        graphs.append(g)
+
+    if not graphs:
+        print("WARNING: No curves with points for {0}, {1}; skipping plot".format(selection, step))
+        c.Close()
+        return
+
+    mg.Draw("ALP")
+    if minY is not None:
+        mg.SetMinimum(minY)
+    elif not logY and not ratio:
+        mg.SetMinimum(0.)
+    if maxY is not None:
+        mg.SetMaximum(maxY)
+    c.SetLogy(logY)
+
+    legend.Draw()
+    drawCMSLabel(c, extraText)
+    c.Update()
+    saveCanvas(c, output, tag, extensions)
+    c.Close()
 
 
-if __name__ == '__main__':
+def makePlots(args):
+    m_X, m_Y = args.mX, args.mY
+    plot1D = m_X is not None or m_Y is not None
+
+    if not plot1D and len(args.input) > 2:
+        print("ERROR: 2D plots accept one input (efficiency map) or two inputs (ratio map)")
+        sys.exit(1)
+    if args.ratio and len(args.input) < 2:
+        print("ERROR: --ratio requires at least two inputs")
+        sys.exit(1)
+
+    categories = [(sel, step) for sel in args.selections for step in args.steps]
+
+    # single pass over the files of each input: all categories collected at once
+    allEffs = []
+    for inputDir in args.input:
+        print("\nProcessing {0}...".format(inputDir))
+        effs = getEfficiencies(inputDir, categories, args.region, args.syst, m_X, m_Y)
+        if not any(effs.values()):
+            print("ERROR: No efficiency points found in {0}".format(inputDir))
+            sys.exit(1)
+        allEffs.append(effs)
+
+    if args.verbose:
+        for inputDir, effs in zip(args.input, allEffs):
+            for cat in categories:
+                for key, val in sorted(effs[cat].items()):
+                    print("{0} {1} {2}: eff = {3:.5g}".format(inputDir, cat, key, val))
+
+    ratio = args.ratio or (not plot1D and len(args.input) == 2)
+    labels = getLegendLabels(args.legend, args.input, args.ratio if plot1D else False)
+
+    print("")
+    for (sel, step) in categories:
+        effs = [e[(sel, step)] for e in allEffs]
+        if plot1D:
+            make1DPlot(effs, sel, step, labels, m_X, m_Y, args.ratio, args.logY,
+                       args.minY, args.maxY, args.extraText, args.output, args.ext)
+        else:
+            make2DPlot(effs, sel, step, labels, args.logZ, args.minZ, args.maxZ,
+                       args.extraText, args.output, args.ext)
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+def setStyle():
     # to run in the batch mode (to prevent canvases from popping up)
     ROOT.gROOT.SetBatch()
 
-    # set plot style
     ROOT.gROOT.SetStyle("Plain")
     ROOT.gStyle.SetPalette(57)
+    ROOT.gStyle.SetOptStat(0)
+    ROOT.gStyle.SetOptTitle(0)
 
-    ROOT.gStyle.SetPadTickX(1)  # to get the tick marks on the opposite side of the frame
-    ROOT.gStyle.SetPadTickY(1)  # to get the tick marks on the opposite side of the frame
+    ROOT.gStyle.SetPadTickX(1)
+    ROOT.gStyle.SetPadTickY(1)
 
-    # tweak margins
-    ROOT.gStyle.SetPadTopMargin(0.1);
-    ROOT.gStyle.SetPadBottomMargin(0.1);
-    ROOT.gStyle.SetPadLeftMargin(0.12);
-    ROOT.gStyle.SetPadRightMargin(0.16);
+    ROOT.gStyle.SetPadTopMargin(0.1)
+    ROOT.gStyle.SetPadBottomMargin(0.1)
+    ROOT.gStyle.SetPadLeftMargin(0.12)
+    ROOT.gStyle.SetPadRightMargin(0.16)
 
-    # tweak axis title offsets
-    ROOT.gStyle.SetTitleOffset(1.5, "Y");
-    ROOT.gStyle.SetTitleOffset(1.25, "Z");
+    ROOT.gStyle.SetTitleOffset(1.5, "Y")
+    ROOT.gStyle.SetTitleOffset(1.25, "Z")
 
-    # set nicer fonts
     ROOT.gStyle.SetTitleFont(42, "")
     ROOT.gStyle.SetTitleFont(42, "XYZ")
     ROOT.gStyle.SetLabelFont(42, "XYZ")
     ROOT.gStyle.SetTextFont(42)
     ROOT.gStyle.SetStatFont(42)
     ROOT.gROOT.ForceStyle()
-    
-    makePlot('/STORE/HHH/Histograms/2017/latest/', 'cutFlowHisto_SR_boosted_nominal', 'Pass', 0.30)
-    makePlot('/STORE/HHH/Histograms/2017/latest/', 'cutFlowHisto_SR_semiboosted_nominal', 'Pass', 0.30)
-    makePlot('/STORE/HHH/Histograms/2017/latest/', 'cutFlowHisto_SR_boosted_nominal', 'Fail', 0.005)
-    makePlot('/STORE/HHH/Histograms/2017/latest/', 'cutFlowHisto_SR_semiboosted_nominal', 'Fail', 0.005)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(
+        description="Plot signal selection efficiencies (2D maps, 2D ratio maps, 1D curves and 1D ratios)",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+
+    parser.add_argument("-i", "--input", dest="input", nargs='*', required=True, metavar="INPUT",
+                        help="Input folder(s) containing the <sample>_Histograms.root files. "
+                             "2D: one folder gives an efficiency map, two give a ratio map (second / first). "
+                             "1D: one curve per folder")
+    parser.add_argument("-o", "--output", dest="output", default="Signal_efficiency.pdf",
+                        help="Output file name. '_<selection>_<category>[_mX-..|_mY-..][_ratio]' is appended to the stem")
+    parser.add_argument("--selections", dest="selections", nargs='*', default=['boosted', 'semiboosted'],
+                        help="Selections (channels) to plot")
+    parser.add_argument("--steps", dest="steps", nargs='*', default=['Pass', 'Fail'],
+                        help="Cut-flow bin labels (categories) to plot")
+    parser.add_argument("--region", dest="region", default="SR",
+                        help="Region in the cut-flow histogram name, cutFlowHisto_<region>_<selection>_<syst>")
+    parser.add_argument("--syst", dest="syst", default="nominal",
+                        help="Systematic variation in the cut-flow histogram name")
+    parser.add_argument("--mX", dest="mX", type=int, default=None,
+                        help="Fix mX and plot efficiency vs mY (1D)")
+    parser.add_argument("--mY", dest="mY", type=int, default=None,
+                        help="Fix mY and plot efficiency vs mX (1D)")
+    parser.add_argument("--ratio", dest="ratio", action="store_true", default=False,
+                        help="For 1D plots with N>1 inputs, plot N-1 ratios to the first input instead of N curves")
+    parser.add_argument("-l", "--legend", dest="legend", nargs='*', default=None,
+                        help="Legend labels (N for curves, or N-1 for 1D ratios). Defaults to the folder names")
+    parser.add_argument("--logY", dest="logY", action="store_true", default=False,
+                        help="Log scale on the y-axis (1D)")
+    parser.add_argument("--minY", dest="minY", type=float, default=None, help="y-axis minimum (1D)")
+    parser.add_argument("--maxY", dest="maxY", type=float, default=None, help="y-axis maximum (1D)")
+    parser.add_argument("--logZ", dest="logZ", action=argparse.BooleanOptionalAction, default=False,
+                        help="Log scale on the z-axis (2D)")
+    parser.add_argument("--minZ", dest="minZ", type=float, default=None,
+                        help="z-axis minimum (2D). Defaults: 0 for maps, {0} for ratios".format(DEFAULT_RATIO_RANGE[0]))
+    parser.add_argument("--maxZ", dest="maxZ", type=float, default=None,
+                        help="z-axis maximum (2D). Defaults: {0} for maps, {1} for ratios".format(
+                            ', '.join('{0} ({1})'.format(v, k) for k, v in DEFAULT_MAX_Z.items()), DEFAULT_RATIO_RANGE[1]))
+    parser.add_argument("--extraText", dest="extraText", default="Simulation",
+                        help="Text drawn next to the CMS label (empty string to disable)")
+    parser.add_argument("--ext", dest="ext", nargs='*', default=['.pdf', '.png'],
+                        help="Output file formats")
+    parser.add_argument("-v", "--verbose", dest="verbose", action="store_true", default=False,
+                        help="Print every efficiency value")
+
+    args = parser.parse_args()
+
+    if args.mX is not None and args.mY is not None:
+        parser.error("--mX and --mY cannot be used at the same time")
+
+    # make sure the suffix of the output name is among the output formats
+    suffix = Path(args.output).suffix
+    if suffix and suffix not in args.ext:
+        args.ext.append(suffix)
+
+    setStyle()
+    makePlots(args)
