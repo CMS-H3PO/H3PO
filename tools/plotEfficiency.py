@@ -109,7 +109,7 @@ def getFitRegionCount(f, region, sel, step, syst, fitRange, warned):
     xmin, xmax, ymin, ymax = fitRange
     bx1, bx2 = getIntegralBinRange(h.GetXaxis(), xmin, xmax, 'x', hname, warned)
     by1, by2 = getIntegralBinRange(h.GetYaxis(), ymin, ymax, 'y', hname, warned)
-    return h.Integral(bx1, bx2, by1, by2), hname
+    return h.Integral(bx1, bx2, by1, by2)/3., hname
 
 
 def getEfficiencies(inputDir, categories, region, syst, m_X=None, m_Y=None, fitRange=None):
