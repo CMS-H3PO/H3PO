@@ -14,7 +14,15 @@ Modes:
     (fixed mY), one curve per input folder  : --mX or --mY
   * 1D ratios to the first input            : --mX/--mY together with --ratio
 
+By default the numerator is the cut-flow bin labelled with the category name.
+With --fit-region it is instead the integral of the 2D mjj_vs_mjjj histogram
+used in the limit-setting fits, over 1000 < mjjj < 4500 GeV and
+200 < mjj < 4500 GeV (configurable with --fitXmin/--fitXmax/--fitYmin/--fitYmax).
+The denominator is always the total count in the first cut-flow bin.
+
 Examples:
+  python plotEfficiency.py -i /STORE/HHH/Histograms/Run2/latest --fit-region
+  python plotEfficiency.py -i /STORE/HHH/Histograms/Run2/latest --fit-region --fitXmin 1200 --fitYmin 300
   python plotEfficiency.py -i /STORE/HHH/Histograms/Run2/latest
   python plotEfficiency.py -i old/ new/ -l Old New
   python plotEfficiency.py -i old/ new/ -l Old New --mX 2000 --ratio
@@ -68,13 +76,55 @@ def getBinByLabel(hist, label):
     return -1
 
 
-def getEfficiencies(inputDir, categories, region, syst, m_X=None, m_Y=None):
+def getIntegralBinRange(axis, lo, hi, axisName, hname, warned):
+    """
+    Return the (first, last) bins covering [lo, hi]. Small offsets keep a value
+    sitting exactly on a bin edge from pulling in the neighbouring bin. Warns
+    (once per histogram/axis) if the range does not fall on bin edges, since only
+    whole bins are integrated.
+    """
+    eps = 1e-6 * (axis.GetXmax() - axis.GetXmin())
+    first = axis.FindBin(lo + eps)
+    last = axis.FindBin(hi - eps)
+    low_edge = axis.GetBinLowEdge(first)
+    up_edge = axis.GetBinUpEdge(last)
+    key = (hname, axisName)
+    if key not in warned and (abs(low_edge - lo) > eps or abs(up_edge - hi) > eps):
+        print("WARNING: Requested {0} range [{1}, {2}] in {3} does not fall on bin edges; "
+              "integrating whole bins over [{4}, {5}]".format(axisName, lo, hi, hname, low_edge, up_edge))
+        warned.add(key)
+    return first, last
+
+
+def getFitRegionCount(f, region, sel, step, syst, fitRange, warned):
+    """
+    Numerator count from the 2D mjj_vs_mjjj histogram used in the fits, integrated
+    over fitRange = (xmin, xmax, ymin, ymax) with x = mjjj and y = mjj.
+    Returns None if the histogram is missing.
+    """
+    hname = 'mjj_vs_mjjj_{0}_{1}_{2}_{3}'.format(region, step.lower(), sel, syst)
+    h = f.Get(hname)
+    if not h:
+        return None, hname
+    xmin, xmax, ymin, ymax = fitRange
+    bx1, bx2 = getIntegralBinRange(h.GetXaxis(), xmin, xmax, 'x', hname, warned)
+    by1, by2 = getIntegralBinRange(h.GetYaxis(), ymin, ymax, 'y', hname, warned)
+    return h.Integral(bx1, bx2, by1, by2), hname
+
+
+def getEfficiencies(inputDir, categories, region, syst, m_X=None, m_Y=None, fitRange=None):
     """
     Open each signal file in inputDir once and extract the efficiency for every
     (selection, step) in categories.
 
+    The denominator is always the total count from the first bin of the cut-flow
+    histogram. The numerator is either the cut-flow bin labelled with the step or,
+    if fitRange is given, the integral of the corresponding mjj_vs_mjjj histogram
+    over the fit region.
+
     Returns {(selection, step): {(mX, mY): efficiency}}.
     """
+    warned = set()
     effs = {cat: {} for cat in categories}
     selections = sorted(set(sel for sel, _ in categories))
 
@@ -108,11 +158,18 @@ def getEfficiencies(inputDir, categories, region, syst, m_X=None, m_Y=None):
             for (s, step) in categories:
                 if s != sel:
                     continue
-                bin_step = getBinByLabel(cf, step)
-                if bin_step < 0:
-                    print("WARNING: Bin '{0}' not found in {1} in {2}, skipping".format(step, hname, file_path))
-                    continue
-                effs[(sel, step)][(mX, mY)] = cf.GetBinContent(bin_step) / totalCount
+                if fitRange is not None:
+                    passCount, h2name = getFitRegionCount(f, region, sel, step, syst, fitRange, warned)
+                    if passCount is None:
+                        print("WARNING: {0} not found in {1}, skipping".format(h2name, file_path))
+                        continue
+                else:
+                    bin_step = getBinByLabel(cf, step)
+                    if bin_step < 0:
+                        print("WARNING: Bin '{0}' not found in {1} in {2}, skipping".format(step, hname, file_path))
+                        continue
+                    passCount = cf.GetBinContent(bin_step)
+                effs[(sel, step)][(mX, mY)] = passCount / totalCount
 
         f.Close()
 
@@ -166,6 +223,20 @@ def getLegendLabels(legends, inputs, ratio):
     return labels if labels else defaults
 
 
+def categoryLabel(selection, step, fitRegion):
+    label = "{0}, {1}".format(selection, step)
+    if fitRegion:
+        label += ", fit region"
+    return label
+
+
+def categoryTag(selection, step, fitRegion):
+    tag = '{0}_{1}'.format(selection, step)
+    if fitRegion:
+        tag += '_fitRegion'
+    return tag
+
+
 def drawCMSLabel(c, extraText):
     if CMS_lumi is not None:
         CMS_lumi.extraText = extraText
@@ -208,9 +279,10 @@ def saveCanvas(c, output, tag, extensions):
 # Plotting
 # ---------------------------------------------------------------------------
 
-def make2DPlot(effs, selection, step, labels, logZ, minZ, maxZ, extraText, output, extensions):
-    effLabel = "Selection efficiency ({0}, {1})".format(selection, step)
-    tag = '{0}_{1}'.format(selection, step)
+def make2DPlot(effs, selection, step, labels, logZ, minZ, maxZ, extraText, output, extensions, fitRegion=False):
+    cat = categoryLabel(selection, step, fitRegion)
+    effLabel = "Selection efficiency ({0})".format(cat)
+    tag = categoryTag(selection, step, fitRegion)
 
     if len(effs) == 1:
         values = effs[0]
@@ -227,7 +299,7 @@ def make2DPlot(effs, selection, step, labels, logZ, minZ, maxZ, extraText, outpu
         if not values:
             print("WARNING: No common points for {0}, {1}; skipping ratio plot".format(selection, step))
             return
-        zTitle = "Ratio of selection efficiencies ({0}, {1})".format(selection, step)
+        zTitle = "Ratio of selection efficiencies ({0})".format(cat)
         if labels and len(labels) == 2:
             zTitle += " ({1} / {0})".format(*labels)
         zmin = DEFAULT_RATIO_RANGE[0] if minZ is None else minZ
@@ -264,14 +336,15 @@ def make2DPlot(effs, selection, step, labels, logZ, minZ, maxZ, extraText, outpu
     c.Close()
 
 
-def make1DPlot(effs, selection, step, labels, m_X, m_Y, ratio, logY, minY, maxY, extraText, output, extensions):
-    effLabel = "Selection efficiency ({0}, {1})".format(selection, step)
-    tag = '{0}_{1}'.format(selection, step)
+def make1DPlot(effs, selection, step, labels, m_X, m_Y, ratio, logY, minY, maxY, extraText, output, extensions, fitRegion=False):
+    cat = categoryLabel(selection, step, fitRegion)
+    effLabel = "Selection efficiency ({0})".format(cat)
+    tag = categoryTag(selection, step, fitRegion)
     tag += '_mX-{0}'.format(m_X) if m_X is not None else '_mY-{0}'.format(m_Y)
 
     if ratio:
         curves = [getRatios(e, effs[0]) for e in effs[1:]]
-        yTitle = "Ratio of selection efficiencies ({0}, {1})".format(selection, step)
+        yTitle = "Ratio of selection efficiencies ({0})".format(cat)
         tag += '_ratio'
     else:
         curves = effs
@@ -342,11 +415,17 @@ def makePlots(args):
 
     categories = [(sel, step) for sel in args.selections for step in args.steps]
 
+    fitRange = None
+    if args.fit_region:
+        fitRange = (args.fitXmin, args.fitXmax, args.fitYmin, args.fitYmax)
+        print("Numerator counts from mjj_vs_mjjj_{0}_<pass|fail>_<selection>_{1} integrated over "
+              "{2} < mjjj < {3} GeV, {4} < mjj < {5} GeV".format(args.region, args.syst, *fitRange))
+
     # single pass over the files of each input: all categories collected at once
     allEffs = []
     for inputDir in args.input:
         print("\nProcessing {0}...".format(inputDir))
-        effs = getEfficiencies(inputDir, categories, args.region, args.syst, m_X, m_Y)
+        effs = getEfficiencies(inputDir, categories, args.region, args.syst, m_X, m_Y, fitRange)
         if not any(effs.values()):
             print("ERROR: No efficiency points found in {0}".format(inputDir))
             sys.exit(1)
@@ -366,10 +445,10 @@ def makePlots(args):
         effs = [e[(sel, step)] for e in allEffs]
         if plot1D:
             make1DPlot(effs, sel, step, labels, m_X, m_Y, args.ratio, args.logY,
-                       args.minY, args.maxY, args.extraText, args.output, args.ext)
+                       args.minY, args.maxY, args.extraText, args.output, args.ext, args.fit_region)
         else:
             make2DPlot(effs, sel, step, labels, args.logZ, args.minZ, args.maxZ,
-                       args.extraText, args.output, args.ext)
+                       args.extraText, args.output, args.ext, args.fit_region)
 
 
 # ---------------------------------------------------------------------------
@@ -423,6 +502,14 @@ if __name__ == '__main__':
                         help="Region in the cut-flow histogram name, cutFlowHisto_<region>_<selection>_<syst>")
     parser.add_argument("--syst", dest="syst", default="nominal",
                         help="Systematic variation in the cut-flow histogram name")
+    parser.add_argument("--fit-region", dest="fit_region", action="store_true", default=False,
+                        help="Compute the numerator counts as integrals of the 2D mjj_vs_mjjj_<region>_<pass|fail>_<selection>_<syst> "
+                             "histograms used in the fits, over the range given by --fitXmin/--fitXmax (mjjj) and --fitYmin/--fitYmax (mjj), "
+                             "instead of taking them from the cut-flow histogram")
+    parser.add_argument("--fitXmin", dest="fitXmin", type=float, default=1000., help="Lower x (mjjj) integration limit in GeV for --fit-region")
+    parser.add_argument("--fitXmax", dest="fitXmax", type=float, default=4500., help="Upper x (mjjj) integration limit in GeV for --fit-region")
+    parser.add_argument("--fitYmin", dest="fitYmin", type=float, default=200., help="Lower y (mjj) integration limit in GeV for --fit-region")
+    parser.add_argument("--fitYmax", dest="fitYmax", type=float, default=4500., help="Upper y (mjj) integration limit in GeV for --fit-region")
     parser.add_argument("--mX", dest="mX", type=int, default=None,
                         help="Fix mX and plot efficiency vs mY (1D)")
     parser.add_argument("--mY", dest="mY", type=int, default=None,
@@ -453,6 +540,8 @@ if __name__ == '__main__':
 
     if args.mX is not None and args.mY is not None:
         parser.error("--mX and --mY cannot be used at the same time")
+    if args.fitXmin >= args.fitXmax or args.fitYmin >= args.fitYmax:
+        parser.error("Fit-region lower limits must be smaller than the upper limits")
 
     # make sure the suffix of the output name is among the output formats
     suffix = Path(args.output).suffix
